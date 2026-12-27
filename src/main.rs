@@ -2,10 +2,17 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+const VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (commit ",
+    env!("VEIL_BUILD_GIT_SHA"),
+    ")"
+);
+
 #[derive(Parser)]
 #[command(
     name = "veil-amnesia",
-    version,
+    version = VERSION,
     about = "Ephemeral encrypted Linux FUSE workspace with deterministic key erasure on exit"
 )]
 struct Cli {
