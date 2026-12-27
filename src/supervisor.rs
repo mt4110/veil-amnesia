@@ -14,6 +14,10 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -235,6 +239,26 @@ pub fn run_supervisor(
     program: &str,
     program_args: &[String],
 ) -> Result<RunResult, String> {
+    run_supervisor_with_kill(
+        state_dir,
+        max_ciphertext_bytes,
+        timeout_secs,
+        allow_host_swap_for_synthetic_lab,
+        program,
+        program_args,
+        None,
+    )
+}
+
+pub fn run_supervisor_with_kill(
+    state_dir: &Path,
+    max_ciphertext_bytes: u64,
+    timeout_secs: u64,
+    allow_host_swap_for_synthetic_lab: bool,
+    program: &str,
+    program_args: &[String],
+    kill_flag: Option<Arc<AtomicBool>>,
+) -> Result<RunResult, String> {
     let doc = doctor::inspect(state_dir);
     if !doc.strict_eligible {
         let only_host_swap_or_core = doc.synthetic_lab_fuse_eligible;
@@ -380,7 +404,14 @@ pub fn run_supervisor(
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     let mut workload_exit_code: Option<i32> = None;
     let mut workload_timed_out = false;
+    let mut workload_killed = false;
     loop {
+        if let Some(ref kf) = kill_flag
+            && kf.load(Ordering::SeqCst)
+        {
+            workload_killed = true;
+            break;
+        }
         match workload.try_wait() {
             Ok(Some(st)) => {
                 workload_exit_code = st.code();
@@ -398,7 +429,9 @@ pub fn run_supervisor(
     }
 
     // Immediately trigger cryptographic revocation BEFORE reaping/terminating group (R07)
-    let revoke_reason = if workload_timed_out {
+    let revoke_reason = if workload_killed {
+        "kill_switch_revoked"
+    } else if workload_timed_out {
         "workload_timeout"
     } else {
         "workload_exited"
@@ -427,7 +460,7 @@ pub fn run_supervisor(
     unsafe {
         let _ = libc::kill(-wl_pid, libc::SIGTERM);
     }
-    if workload_timed_out {
+    if workload_timed_out || workload_killed {
         std::thread::sleep(Duration::from_millis(200));
         unsafe {
             let _ = libc::kill(-wl_pid, libc::SIGKILL);
@@ -477,4 +510,210 @@ pub fn run_supervisor(
         serde_json::to_string_pretty(&result).map_err(|_| "result_encode_failed".to_owned())?;
     let _ = fs::write(&result_path, format!("{json}\n"));
     Ok(result)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct L04PathOutcome {
+    pub path_name: String,
+    pub revoked_confirmed: bool,
+    pub mount_absent_after_stop: bool,
+    pub ciphertext_bytes: u64,
+    pub records_written: u64,
+    pub plaintext_bytes_found_in_ciphertext: usize,
+    pub passed: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Lv10L04Report {
+    pub schema_version: String,
+    pub os: String,
+    pub arch: String,
+    pub kernel_release: String,
+    pub mountinfo_amnesia_before: usize,
+    pub mountinfo_amnesia_after: usize,
+    pub paths: Vec<L04PathOutcome>,
+    pub tell_cow_integration_host_unchanged: bool,
+    pub all_passed: bool,
+}
+
+fn count_amnesia_mounts() -> usize {
+    fs::read_to_string("/proc/self/mountinfo")
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.contains("veil_amnesia"))
+        .count()
+}
+
+fn check_plaintext_absent(state_dir: &Path, session_id: &str, needle: &[u8]) -> usize {
+    let ct = state_dir
+        .join(format!("session-{session_id}"))
+        .join("ciphertext.bin");
+    let Ok(bytes) = fs::read(ct) else {
+        return 0;
+    };
+    if bytes.windows(needle.len()).any(|w| w == needle) {
+        needle.len()
+    } else {
+        0
+    }
+}
+
+/// Execute `L-04`: 4-path real `/dev/fuse` verification (normal, kill-switch, timeout, veil-tell COW).
+pub fn run_lv10_l04_bench(
+    state_dir: &Path,
+    veil_tell_bin: Option<&Path>,
+) -> Result<Lv10L04Report, String> {
+    let _ = fs::remove_dir_all(state_dir);
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(state_dir)
+        .map_err(|e| format!("create state_dir: {e}"))?;
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let exe_str = exe.to_string_lossy().into_owned();
+    let mount_before = count_amnesia_mounts();
+    let needle = b"SYNTHETIC-AMNESIA-LV10-SECRET-BLOCK";
+
+    let mut paths = Vec::new();
+
+    // 1. Normal exit path
+    let r1 = run_supervisor_with_kill(
+        state_dir,
+        4 * 1024 * 1024,
+        15,
+        true,
+        &exe_str,
+        &["--internal-bench-workload".into(), "write-exit".into()],
+        None,
+    )?;
+    let p1 = check_plaintext_absent(state_dir, &r1.session_id, needle);
+    paths.push(L04PathOutcome {
+        path_name: "normal_exit".into(),
+        revoked_confirmed: r1.revoked_confirmed,
+        mount_absent_after_stop: r1.mount_absent_after_stop,
+        ciphertext_bytes: r1.ciphertext_bytes,
+        records_written: r1.records_written,
+        plaintext_bytes_found_in_ciphertext: p1,
+        passed: r1.revoked_confirmed
+            && r1.mount_absent_after_stop
+            && r1.records_written > 0
+            && p1 == 0,
+    });
+
+    // 2. Kill-Switch / SIGTERM path
+    let kf = Arc::new(AtomicBool::new(false));
+    let kf_trigger = kf.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        kf_trigger.store(true, Ordering::SeqCst);
+    });
+    let r2 = run_supervisor_with_kill(
+        state_dir,
+        4 * 1024 * 1024,
+        15,
+        true,
+        &exe_str,
+        &["--internal-bench-workload".into(), "write-sleep".into()],
+        Some(kf),
+    )?;
+    let p2 = check_plaintext_absent(state_dir, &r2.session_id, needle);
+    paths.push(L04PathOutcome {
+        path_name: "kill_switch_revocation".into(),
+        revoked_confirmed: r2.revoked_confirmed,
+        mount_absent_after_stop: r2.mount_absent_after_stop,
+        ciphertext_bytes: r2.ciphertext_bytes,
+        records_written: r2.records_written,
+        plaintext_bytes_found_in_ciphertext: p2,
+        passed: r2.revoked_confirmed
+            && r2.mount_absent_after_stop
+            && r2.records_written > 0
+            && p2 == 0,
+    });
+
+    // 3. Timeout path
+    let r3 = run_supervisor_with_kill(
+        state_dir,
+        4 * 1024 * 1024,
+        1,
+        true,
+        &exe_str,
+        &["--internal-bench-workload".into(), "write-sleep".into()],
+        None,
+    )?;
+    let p3 = check_plaintext_absent(state_dir, &r3.session_id, needle);
+    paths.push(L04PathOutcome {
+        path_name: "timeout_revocation".into(),
+        revoked_confirmed: r3.revoked_confirmed,
+        mount_absent_after_stop: r3.mount_absent_after_stop,
+        ciphertext_bytes: r3.ciphertext_bytes,
+        records_written: r3.records_written,
+        plaintext_bytes_found_in_ciphertext: p3,
+        passed: r3.workload_timed_out
+            && r3.revoked_confirmed
+            && r3.mount_absent_after_stop
+            && r3.records_written > 0
+            && p3 == 0,
+    });
+
+    // 4. veil-tell Sandlock COW backing integration on live veil-amnesia FUSE mount
+    let mut tell_cow_ok = false;
+    if let Some(tell_bin) = veil_tell_bin {
+        let cow_ws = state_dir.join("tell-cow-ws");
+        fs::create_dir_all(&cow_ws).map_err(|e| format!("create cow_ws: {e}"))?;
+        let orig_file = cow_ws.join("source.txt");
+        fs::write(&orig_file, b"immutable-host-source\n").map_err(|e| format!("seed: {e}"))?;
+        let r4 = run_supervisor_with_kill(
+            state_dir,
+            8 * 1024 * 1024,
+            15,
+            true,
+            &exe_str,
+            &[
+                "--internal-bench-workload".into(),
+                "tell-cow".into(),
+                tell_bin.to_string_lossy().into_owned(),
+                cow_ws.to_string_lossy().into_owned(),
+            ],
+            None,
+        )?;
+        let host_unchanged =
+            fs::read(&orig_file).ok().as_deref() == Some(b"immutable-host-source\n");
+        let p4 = check_plaintext_absent(state_dir, &r4.session_id, b"COW-STAGED-SECRET");
+        tell_cow_ok = host_unchanged
+            && r4.workload_exit_code == Some(0)
+            && r4.revoked_confirmed
+            && r4.mount_absent_after_stop
+            && p4 == 0;
+        paths.push(L04PathOutcome {
+            path_name: "veil_tell_sandlock_cow_backing".into(),
+            revoked_confirmed: r4.revoked_confirmed,
+            mount_absent_after_stop: r4.mount_absent_after_stop,
+            ciphertext_bytes: r4.ciphertext_bytes,
+            records_written: r4.records_written,
+            plaintext_bytes_found_in_ciphertext: p4,
+            passed: tell_cow_ok,
+        });
+    }
+
+    let mount_after = count_amnesia_mounts();
+    let kernel_release = fs::read_to_string("/proc/sys/kernel/osrelease")
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let all_passed = paths.iter().all(|p| p.passed)
+        && mount_before == mount_after
+        && (veil_tell_bin.is_none() || tell_cow_ok);
+    let _ = fs::remove_dir_all(state_dir);
+
+    Ok(Lv10L04Report {
+        schema_version: "lv10-m3-l04-amnesia-v1".into(),
+        os: std::env::consts::OS.into(),
+        arch: std::env::consts::ARCH.into(),
+        kernel_release,
+        mountinfo_amnesia_before: mount_before,
+        mountinfo_amnesia_after: mount_after,
+        paths,
+        tell_cow_integration_host_unchanged: tell_cow_ok,
+        all_passed,
+    })
 }

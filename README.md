@@ -1,30 +1,30 @@
 # veil-amnesia
 
-自分のLinux環境で使う、一時的な暗号化作業領域を作るためのRust製CLIの計画です。
-指定した処理の終了に合わせて、作業領域の復号に必要な鍵を保持しない状態へ移します。
+Pure-Rust ephemeral encrypted Linux `/dev/fuse` workspace with deterministic cryptographic key erasure on command exit, timeout, or kill-switch revocation.
 
-**現在は設計段階です。実装・実機検証・配布はまだありません。**
-このリポジトリにあるのは計画と設計であり、以下の機能が利用できることを意味しません。
+## What It Guarantees (and What It Does Not)
 
-## 最初に作るもの
+- **Ciphertext-only backing store**: Every 4,096-byte plaintext block is encrypted in-process with `XChaCha20-Poly1305` (256-bit OS CSPRNG key, 192-bit unique session prefix + monotonic counter nonce, AAD bound to `VAM1 || session_id || inode || block_idx`).
+- **Deterministic key revocation**: The encryption key lives exclusively in the isolated worker process (protected with `mlock`, `RLIMIT_CORE=0`, `PR_SET_DUMPABLE=0`, and `zeroize`). Upon workload exit, timeout, or kill-switch signal, the key is zeroized before unmounting FUSE and verifying `/proc/self/mountinfo` absence.
+- **Explicit operational boundaries**: `veil-amnesia doctor` reports host swap or pipe `core_pattern` blockers honestly. It does not claim full-disk erasure, arbitrary GUI/IDE sandboxing, or network egress blocking (pair with `veil-tell`, `veil-warden`, and `veil-proxy` for full multi-layer isolation).
 
-Linux上の、信頼する単一のフォアグラウンドCLI処理を対象にします。
-処理には通常のファイル読み書きができるマウントを渡し、裏側には暗号文だけを保存する計画です。
-最初の動作確認は合成データで行い、実用する処理は実装前のM0で具体化します。
+## Quickstart (Linux)
 
-端末全体のデータ残留防止、任意アプリの隔離、情報の外部送信防止、RAM全体の完全消去を
-保証するものではありません。macOS、IDE、既存サーバーへの接続は初期対象に含めません。
+```bash
+mkdir -m 0700 /tmp/amnesia-state
+veil-amnesia doctor --state-dir /tmp/amnesia-state
+veil-amnesia run \
+  --state-dir /tmp/amnesia-state \
+  --max-ciphertext-bytes 16777216 \
+  --timeout-secs 30 \
+  -- /bin/sh -c 'echo synthetic > "$VEIL_AMNESIA_DIR/secret.txt"'
+```
 
-## 文書
+## Integration with Veil OS Defense Stack
 
-- [計画書](docs/PLAN.md)：目的、利用場面、範囲、方式の選択、継続・停止条件。
-- [マイルストーン](docs/MILESTONES.md)：実装順序、成果物、受入条件、未完了事項。
-- [詳細設計](docs/DESIGN.md)：CLI、プロセスと鍵の所有、暗号形式、状態、異常系。
-- [受入検証](docs/VALIDATION.md)：要件と試験の対応、期待結果、証拠と限界。
-- [実装担当向け手順](docs/IMPLEMENTATION.md)：作業順序、モジュール、判断事項、禁止事項。
-- [一次資料と依存](docs/REFERENCES.md)：参照したAPI、候補版、実装前に固定する事項。
+- **`veil-tell --cow-backing`**: Mount a `veil-amnesia` directory as the Copy-on-Write staging target for Sandlock workspaces so unreviewed agent writes remain ciphertext-only at rest and vanish on abort.
+- **`veil-proxy` Kill-Switch Bus**: Connects to `veil-kill-switch-v1` closed-loop revocation to deterministically zeroize keys and unmount active workspaces on policy violation.
 
-実装コード、Cargo/Nix設定、インストールコマンドはまだ提供しません。
-「終了したら画面から消えること」と「端末全体から復元できないこと」は区別します。
-GitHubのAboutにある完全消去・DLPの表現は、この設計の保証を表しません。
-Aboutの変更は今回のローカル文書作成には含めていません。
+## License
+
+MIT — see [LICENSE](LICENSE).

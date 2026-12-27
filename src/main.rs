@@ -20,6 +20,15 @@ enum Commands {
         #[arg(long)]
         state_dir: PathBuf,
     },
+    /// Run L-04 4-path real /dev/fuse verification suite (normal, kill-switch, timeout, veil-tell COW)
+    BenchLv10 {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        veil_tell_bin: Option<PathBuf>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// Run a foreground command inside an ephemeral encrypted FUSE mount
     Run {
         #[arg(long)]
@@ -41,6 +50,86 @@ fn main() -> ExitCode {
     #[cfg(target_os = "linux")]
     {
         let raw_args: Vec<String> = std::env::args().collect();
+        if raw_args.get(1).map(String::as_str) == Some("--internal-bench-workload") {
+            let mode = raw_args.get(2).map(String::as_str).unwrap_or("");
+            let Ok(amnesia_dir) = std::env::var("VEIL_AMNESIA_DIR") else {
+                return ExitCode::from(2);
+            };
+            match mode {
+                "write-exit" => {
+                    let p = PathBuf::from(&amnesia_dir).join("secret.txt");
+                    if std::fs::write(&p, b"SYNTHETIC-AMNESIA-LV10-SECRET-BLOCK\n").is_err() {
+                        return ExitCode::from(3);
+                    }
+                    let ok = std::fs::read(&p)
+                        .map(|b| b == b"SYNTHETIC-AMNESIA-LV10-SECRET-BLOCK\n")
+                        .unwrap_or(false);
+                    return if ok {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(4)
+                    };
+                }
+                "write-sleep" => {
+                    let p = PathBuf::from(&amnesia_dir).join("secret.txt");
+                    let _ = std::fs::write(&p, b"SYNTHETIC-AMNESIA-LV10-SECRET-BLOCK\n");
+                    std::thread::sleep(std::time::Duration::from_secs(10));
+                    return ExitCode::SUCCESS;
+                }
+                "tell-cow" => {
+                    let Some(tell_bin) = raw_args.get(3) else {
+                        return ExitCode::from(2);
+                    };
+                    let Some(ws) = raw_args.get(4) else {
+                        return ExitCode::from(2);
+                    };
+                    let self_exe = std::env::current_exe().unwrap_or_default();
+                    let status = std::process::Command::new(tell_bin)
+                        .args([
+                            "sandlock",
+                            "run",
+                            "--cwd",
+                            ws,
+                            "--cow-mode",
+                            "abort",
+                            "--cow-backing",
+                            &amnesia_dir,
+                            "--ro-path",
+                            self_exe
+                                .parent()
+                                .unwrap_or(std::path::Path::new("/"))
+                                .to_str()
+                                .unwrap_or("/"),
+                            "--",
+                            self_exe.to_str().unwrap_or(""),
+                            "--internal-bench-workload",
+                            "mutate-ws",
+                            ws,
+                        ])
+                        .status();
+                    return match status {
+                        Ok(s) if s.success() => ExitCode::SUCCESS,
+                        _ => ExitCode::from(5),
+                    };
+                }
+                "mutate-ws" => {
+                    let Some(ws) = raw_args.get(3) else {
+                        return ExitCode::from(2);
+                    };
+                    let target = PathBuf::from(ws).join("source.txt");
+                    if std::fs::write(&target, b"COW-STAGED-SECRET-OVERWRITE\n").is_err() {
+                        return ExitCode::from(6);
+                    }
+                    let read_back = std::fs::read(&target).unwrap_or_default();
+                    return if read_back == b"COW-STAGED-SECRET-OVERWRITE\n" {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(7)
+                    };
+                }
+                _ => return ExitCode::from(2),
+            }
+        }
         if raw_args.get(1).map(String::as_str) == Some("--internal-worker") {
             if raw_args.len() != 7 {
                 return ExitCode::from(2);
@@ -71,6 +160,48 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)
+            }
+        }
+        Commands::BenchLv10 {
+            state_dir,
+            veil_tell_bin,
+            out,
+        } => {
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (state_dir, veil_tell_bin, out);
+                eprintln!("veil-amnesia bench-lv10 requires Linux with /dev/fuse");
+                ExitCode::from(3)
+            }
+            #[cfg(target_os = "linux")]
+            {
+                match veil_amnesia::supervisor::run_lv10_l04_bench(
+                    &state_dir,
+                    veil_tell_bin.as_deref(),
+                ) {
+                    Ok(rep) => {
+                        if let Ok(json) = serde_json::to_string_pretty(&rep) {
+                            if let Some(p) = out {
+                                if let Some(parent) = p.parent()
+                                    && !parent.as_os_str().is_empty()
+                                {
+                                    let _ = std::fs::create_dir_all(parent);
+                                }
+                                let _ = std::fs::write(&p, format!("{json}\n"));
+                            }
+                            println!("{json}");
+                        }
+                        if rep.all_passed {
+                            ExitCode::SUCCESS
+                        } else {
+                            ExitCode::from(1)
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("veil-amnesia bench-lv10 error: {e}");
+                        ExitCode::from(1)
+                    }
+                }
             }
         }
         Commands::Run {
