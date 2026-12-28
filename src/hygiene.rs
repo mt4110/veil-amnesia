@@ -7,11 +7,12 @@
 
 use crate::doctor::DoctorReport;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
-use std::io::Read;
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const HYGIENE_SCHEMA_V1: &str = "veil-host-hygiene-v1";
 pub const HYGIENE_SCHEMA_VERSION_V1: u32 = 1;
@@ -153,7 +154,48 @@ fn empty_failed_evaluation(blocker: &str) -> HygieneEvaluation {
     }
 }
 
-fn read_regular_bounded(path: &std::path::Path, max_bytes: usize) -> Result<Vec<u8>, &'static str> {
+static SNAPSHOT_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct PrivateSnapshotDir {
+    path: PathBuf,
+}
+
+impl PrivateSnapshotDir {
+    fn create() -> Option<Self> {
+        let mut rand_bytes = [0u8; 8];
+        getrandom::fill(&mut rand_bytes).ok()?;
+        let rand_u64 = u64::from_le_bytes(rand_bytes);
+        let seq = SNAPSHOT_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir_name = format!(
+            "veil-amnesia-hygiene-{}-{seq}-{rand_u64:016x}",
+            std::process::id()
+        );
+        let path = std::env::temp_dir().join(dir_name);
+        DirBuilder::new().mode(0o700).create(&path).ok()?;
+        Some(Self { path })
+    }
+
+    fn write_private_file(&self, name: &str, bytes: &[u8]) -> Option<PathBuf> {
+        let file_path = self.path.join(name);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&file_path)
+            .ok()?;
+        file.write_all(bytes).ok()?;
+        file.flush().ok()?;
+        Some(file_path)
+    }
+}
+
+impl Drop for PrivateSnapshotDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn read_regular_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, &'static str> {
     let meta = fs::symlink_metadata(path).map_err(|_| "hygiene_report_unreadable")?;
     if meta.file_type().is_symlink() {
         return Err("hygiene_report_is_symlink");
@@ -186,31 +228,25 @@ fn read_regular_bounded(path: &std::path::Path, max_bytes: usize) -> Result<Vec<
     Ok(buf)
 }
 
-fn verify_regular_envelope(path: &std::path::Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return false;
-    }
-    meta.len() <= MAX_PRESIGN_ENVELOPE_BYTES as u64
-}
-
 fn verify_presign_signature(
     opts: &HygieneVerifyOptions,
-    envelope_path: &std::path::Path,
+    report_bytes: &[u8],
+    envelope_path: &Path,
     expected_epoch: u64,
 ) -> Option<String> {
-    if !verify_regular_envelope(envelope_path) {
-        return None;
-    }
+    let envelope_bytes = read_regular_bounded(envelope_path, MAX_PRESIGN_ENVELOPE_BYTES).ok()?;
+    let snapshot_dir = PrivateSnapshotDir::create()?;
+    let subject_snapshot =
+        snapshot_dir.write_private_file("hygiene-snapshot.json", report_bytes)?;
+    let envelope_snapshot =
+        snapshot_dir.write_private_file("hygiene-envelope.json", &envelope_bytes)?;
 
     let mut cmd = Command::new(&opts.presign_bin);
     cmd.arg("verify")
         .arg("--envelope")
-        .arg(envelope_path)
+        .arg(&envelope_snapshot)
         .arg("--subject")
-        .arg(&opts.report_path);
+        .arg(&subject_snapshot);
     for key in &opts.presign_public_keys {
         cmd.arg("--public-key").arg(key);
     }
@@ -292,11 +328,34 @@ pub fn evaluate_hygiene_report(
         hygiene_blockers.push("hygiene_hibernation_not_disabled".to_owned());
     }
 
-    let effective_memlock_sufficient =
+    let report_memlock_ok =
         report.memlock_sufficient && report.memlock_limit_bytes >= MIN_RECOMMENDED_MEMLOCK_BYTES;
-    if !effective_memlock_sufficient {
+    if !report_memlock_ok {
         hygiene_blockers.push("hygiene_memlock_insufficient".to_owned());
     }
+
+    let live_memlock_ok = match live.memlock_limit_bytes {
+        None => {
+            hygiene_blockers.push("live_memlock_limit_unavailable".to_owned());
+            if report.memlock_sufficient {
+                conflicts_with_live_probe = true;
+            }
+            false
+        }
+        Some(live_limit) => {
+            if live_limit < MIN_RECOMMENDED_MEMLOCK_BYTES {
+                hygiene_blockers.push("live_memlock_insufficient".to_owned());
+                if report.memlock_sufficient || report.memlock_limit_bytes > live_limit {
+                    conflicts_with_live_probe = true;
+                    hygiene_blockers.push("hygiene_conflicts_with_live_memlock".to_owned());
+                }
+                false
+            } else {
+                true
+            }
+        }
+    };
+    let effective_memlock_sufficient = report_memlock_ok && live_memlock_ok;
 
     if opts.require_hw_attestation && !report.attestation_tier.is_hardware() {
         hygiene_blockers.push("hygiene_requires_hw_attestation".to_owned());
@@ -330,7 +389,8 @@ pub fn evaluate_hygiene_report(
                 hygiene_blockers.push("hygiene_missing_presign_public_key".to_owned());
                 (false, None)
             } else {
-                match verify_presign_signature(opts, envelope_path, report.monotonic_epoch) {
+                match verify_presign_signature(opts, &bytes, envelope_path, report.monotonic_epoch)
+                {
                     Some(signer_key_id) => (true, Some(signer_key_id)),
                     None => {
                         hygiene_blockers.push("hygiene_presign_verification_failed".to_owned());
@@ -911,5 +971,128 @@ mod tests {
             serde_json::from_str(legacy_json).expect("legacy DoctorReport deserialize");
         assert!(parsed.memlock_limit_bytes.is_none());
         assert!(parsed.hygiene_attestation.is_none());
+    }
+
+    #[test]
+    fn snapshot_verifier_uses_private_copy_and_cleans_up() {
+        let dir = TempDir::new().expect("tempdir");
+        let live = sample_live_doctor(true, true, true);
+        let report = sample_report("linux");
+        let (report_path, envelope_path, key_path) = write_fixture_files(&dir, &report);
+
+        let recorded_subject = dir.path().join("recorded-subject.txt");
+        let recorded_envelope = dir.path().join("recorded-envelope.txt");
+        let script = format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             SUBJECT=\"\"\n\
+             ENVELOPE=\"\"\n\
+             while [ \"$#\" -gt 0 ]; do\n\
+               case \"$1\" in\n\
+                 --subject) SUBJECT=\"$2\"; shift 2 ;;\n\
+                 --envelope) ENVELOPE=\"$2\"; shift 2 ;;\n\
+                 *) shift ;;\n\
+               esac\n\
+             done\n\
+             printf '%s' \"$SUBJECT\" > '{}'\n\
+             printf '%s' \"$ENVELOPE\" > '{}'\n\
+             cmp -s \"$SUBJECT\" '{}'\n\
+             cmp -s \"$ENVELOPE\" '{}'\n\
+             printf '{{\"verified\":true,\"monotonic_epoch\":5,\"signer_key_id\":\"key-l2-snap\"}}\\n'\n",
+            recorded_subject.display(),
+            recorded_envelope.display(),
+            report_path.display(),
+            envelope_path.display(),
+        );
+        let presign_bin = write_mock_presign(&dir, "check-snapshot.sh", &script);
+
+        let opts = HygieneVerifyOptions {
+            report_path: report_path.clone(),
+            presign_envelope: Some(envelope_path.clone()),
+            presign_public_keys: vec![key_path],
+            presign_bin,
+            min_epoch: 5,
+            now_unix: 1_700_000_100,
+            require_hw_attestation: true,
+        };
+
+        let eval = evaluate_hygiene_report(&opts, &live);
+        assert!(eval.hygiene_eligible, "{:?}", eval.hygiene_blockers);
+        assert!(eval.signature_verified);
+        assert_eq!(eval.presign_signer_key_id.as_deref(), Some("key-l2-snap"));
+
+        let snap_subject = PathBuf::from(
+            fs::read_to_string(&recorded_subject).expect("read recorded subject path"),
+        );
+        let snap_envelope = PathBuf::from(
+            fs::read_to_string(&recorded_envelope).expect("read recorded envelope path"),
+        );
+        assert_ne!(snap_subject, report_path);
+        assert_ne!(snap_envelope, envelope_path);
+        assert!(
+            !snap_subject.exists(),
+            "snapshot subject should be cleaned up"
+        );
+        assert!(
+            !snap_envelope.exists(),
+            "snapshot envelope should be cleaned up"
+        );
+        assert!(
+            !snap_subject.parent().expect("snapshot parent").exists(),
+            "snapshot directory should be cleaned up"
+        );
+    }
+
+    #[test]
+    fn live_memlock_insufficient_and_unavailable_override_report() {
+        let dir = TempDir::new().expect("tempdir");
+        let report = sample_report("linux");
+        let (report_path, envelope_path, key_path) = write_fixture_files(&dir, &report);
+        let presign_bin = write_valid_presign(&dir, 5, "key-l2");
+
+        let opts = HygieneVerifyOptions {
+            report_path,
+            presign_envelope: Some(envelope_path),
+            presign_public_keys: vec![key_path],
+            presign_bin,
+            min_epoch: 1,
+            now_unix: 1_700_000_100,
+            require_hw_attestation: false,
+        };
+
+        // Case 1: live RLIMIT_MEMLOCK is 0 (< 16 MiB) while report claims 64 MiB sufficient.
+        let mut live_zero = sample_live_doctor(true, true, true);
+        live_zero.memlock_limit_bytes = Some(0);
+        let eval_zero = evaluate_hygiene_report(&opts, &live_zero);
+        assert!(eval_zero.report_loaded);
+        assert!(eval_zero.signature_verified);
+        assert!(!eval_zero.memlock_sufficient);
+        assert!(eval_zero.conflicts_with_live_probe);
+        assert!(!eval_zero.hygiene_eligible);
+        assert!(
+            eval_zero
+                .hygiene_blockers
+                .contains(&"live_memlock_insufficient".to_owned())
+        );
+        assert!(
+            eval_zero
+                .hygiene_blockers
+                .contains(&"hygiene_conflicts_with_live_memlock".to_owned())
+        );
+
+        // Case 2: live RLIMIT_MEMLOCK is unavailable (None) while report claims sufficient.
+        let mut live_none = sample_live_doctor(true, true, true);
+        live_none.memlock_limit_bytes = None;
+        let eval_none = evaluate_hygiene_report(&opts, &live_none);
+        assert!(eval_none.report_loaded);
+        assert!(eval_none.signature_verified);
+        assert!(!eval_none.memlock_sufficient);
+        assert!(eval_none.conflicts_with_live_probe);
+        assert!(!eval_none.hygiene_eligible);
+        assert!(
+            eval_none
+                .hygiene_blockers
+                .contains(&"live_memlock_limit_unavailable".to_owned())
+        );
     }
 }

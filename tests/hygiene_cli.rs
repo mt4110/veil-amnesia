@@ -6,7 +6,7 @@ use tempfile::TempDir;
 use veil_amnesia::doctor::DoctorReport;
 use veil_amnesia::hygiene::{
     DiskEncryptionBackend, HYGIENE_SCHEMA_V1, HYGIENE_SCHEMA_VERSION_V1, HostHygieneReport,
-    HygieneAttestationTier,
+    HygieneAttestationTier, MIN_RECOMMENDED_MEMLOCK_BYTES,
 };
 
 fn bin_path() -> &'static str {
@@ -159,7 +159,12 @@ fn doctor_with_signed_and_unsigned_hygiene_report_cli() {
     );
     if !signed_doc.is_linux {
         // Non-Linux live probe keeps strict_eligible=false even when hygiene report is eligible
-        assert!(signed_eval.hygiene_eligible);
+        if signed_doc
+            .memlock_limit_bytes
+            .is_some_and(|b| b >= MIN_RECOMMENDED_MEMLOCK_BYTES)
+        {
+            assert!(signed_eval.hygiene_eligible);
+        }
         assert!(!signed_doc.strict_eligible);
         assert_eq!(signed_out.status.code(), Some(1));
     }
