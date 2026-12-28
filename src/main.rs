@@ -26,6 +26,20 @@ enum Commands {
     Doctor {
         #[arg(long)]
         state_dir: PathBuf,
+        #[arg(long)]
+        hygiene_report: Option<PathBuf>,
+        #[arg(long)]
+        presign_envelope: Option<PathBuf>,
+        #[arg(long)]
+        presign_key: Vec<PathBuf>,
+        #[arg(long)]
+        presign_bin: Option<PathBuf>,
+        #[arg(long, default_value_t = 1)]
+        min_epoch: u64,
+        #[arg(long)]
+        now_unix: Option<u64>,
+        #[arg(long, default_value_t = false)]
+        require_hw_attestation: bool,
     },
     /// Run L-04 4-path real /dev/fuse verification suite (normal, kill-switch, timeout, veil-tell COW)
     BenchLv10 {
@@ -158,8 +172,49 @@ fn main() -> ExitCode {
 
     let cli = Cli::parse();
     match cli.command {
-        Commands::Doctor { state_dir } => {
-            let report = veil_amnesia::doctor::inspect(&state_dir);
+        Commands::Doctor {
+            state_dir,
+            hygiene_report,
+            presign_envelope,
+            presign_key,
+            presign_bin,
+            min_epoch,
+            now_unix,
+            require_hw_attestation,
+        } => {
+            let hygiene_opts = match hygiene_report {
+                None => {
+                    if presign_envelope.is_some()
+                        || !presign_key.is_empty()
+                        || require_hw_attestation
+                    {
+                        eprintln!(
+                            "error: --presign-envelope, --presign-key, and --require-hw-attestation require --hygiene-report"
+                        );
+                        return ExitCode::from(2);
+                    }
+                    None
+                }
+                Some(report_path) => {
+                    let now = now_unix.unwrap_or_else(|| {
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0)
+                    });
+                    Some(veil_amnesia::hygiene::HygieneVerifyOptions {
+                        report_path,
+                        presign_envelope,
+                        presign_public_keys: presign_key,
+                        presign_bin: presign_bin.unwrap_or_else(|| PathBuf::from("veil-presign")),
+                        min_epoch,
+                        now_unix: now,
+                        require_hw_attestation,
+                    })
+                }
+            };
+            let report =
+                veil_amnesia::doctor::inspect_with_hygiene(&state_dir, hygiene_opts.as_ref());
             if let Ok(json) = serde_json::to_string_pretty(&report) {
                 println!("{json}");
             }
