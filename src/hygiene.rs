@@ -457,6 +457,7 @@ mod tests {
             blockers: Vec::new(),
             memlock_limit_bytes: Some(64 * 1024 * 1024),
             hygiene_attestation: None,
+            macos_hygiene: None,
         }
     }
 

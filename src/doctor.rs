@@ -24,6 +24,8 @@ pub struct DoctorReport {
     pub memlock_limit_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hygiene_attestation: Option<crate::hygiene::HygieneEvaluation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos_hygiene: Option<crate::macos_hygiene::MacosHygieneProbe>,
 }
 
 pub fn inspect(state_dir: &Path) -> DoctorReport {
@@ -123,6 +125,11 @@ pub fn inspect(state_dir: &Path) -> DoctorReport {
         blockers,
         memlock_limit_bytes: crate::hygiene::inspect_local_memlock_bytes(),
         hygiene_attestation: None,
+        macos_hygiene: if cfg!(target_os = "macos") {
+            Some(crate::macos_hygiene::inspect_macos_hygiene(state_dir))
+        } else {
+            None
+        },
     }
 }
 
