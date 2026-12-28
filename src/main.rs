@@ -41,6 +41,19 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         require_hw_attestation: bool,
     },
+    /// Inspect or protect a local macOS workspace directory (SIP, Gatekeeper, FileVault, Spotlight, Time Machine, iCloud)
+    MacosHygiene {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long, default_value_t = false)]
+        protect_dir: bool,
+        #[arg(long)]
+        emit_hygiene_report: Option<PathBuf>,
+        #[arg(long, default_value_t = 1)]
+        epoch: u64,
+        #[arg(long, default_value_t = 86400)]
+        ttl_secs: u64,
+    },
     /// Run L-04 4-path real /dev/fuse verification suite (normal, kill-switch, timeout, veil-tell COW)
     BenchLv10 {
         #[arg(long)]
@@ -219,6 +232,55 @@ fn main() -> ExitCode {
                 println!("{json}");
             }
             if report.strict_eligible {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        Commands::MacosHygiene {
+            dir,
+            protect_dir,
+            emit_hygiene_report,
+            epoch,
+            ttl_secs,
+        } => {
+            if protect_dir
+                && let Err(e) = veil_amnesia::macos_hygiene::protect_local_macos_dir(&dir)
+            {
+                eprintln!("veil-amnesia macos-hygiene protect error: {e}");
+                return ExitCode::from(1);
+            }
+            let probe = veil_amnesia::macos_hygiene::inspect_macos_hygiene(&dir);
+            if let Some(out_path) = emit_hygiene_report {
+                match veil_amnesia::macos_hygiene::build_macos_hygiene_report(
+                    &probe,
+                    epoch,
+                    ttl_secs,
+                    veil_amnesia::hygiene::HygieneAttestationTier::OsVerified,
+                    None,
+                ) {
+                    Ok(rep) => match serde_json::to_string_pretty(&rep) {
+                        Ok(json) => {
+                            if let Err(e) = std::fs::write(&out_path, format!("{json}\n")) {
+                                eprintln!("failed writing hygiene report: {e}");
+                                return ExitCode::from(1);
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("failed serializing hygiene report: {e}");
+                            return ExitCode::from(1);
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("veil-amnesia macos-hygiene report error: {e}");
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            if let Ok(json) = serde_json::to_string_pretty(&probe) {
+                println!("{json}");
+            }
+            if probe.macos_hygiene_eligible {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)
