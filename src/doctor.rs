@@ -20,6 +20,10 @@ pub struct DoctorReport {
     pub strict_eligible: bool,
     pub synthetic_lab_fuse_eligible: bool,
     pub blockers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memlock_limit_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hygiene_attestation: Option<crate::hygiene::HygieneEvaluation>,
 }
 
 pub fn inspect(state_dir: &Path) -> DoctorReport {
@@ -117,5 +121,27 @@ pub fn inspect(state_dir: &Path) -> DoctorReport {
         strict_eligible,
         synthetic_lab_fuse_eligible,
         blockers,
+        memlock_limit_bytes: crate::hygiene::inspect_local_memlock_bytes(),
+        hygiene_attestation: None,
     }
+}
+
+pub fn inspect_with_hygiene(
+    state_dir: &Path,
+    hygiene: Option<&crate::hygiene::HygieneVerifyOptions>,
+) -> DoctorReport {
+    let mut report = inspect(state_dir);
+    if let Some(opts) = hygiene {
+        let eval = crate::hygiene::evaluate_hygiene_report(opts, &report);
+        if !eval.hygiene_eligible {
+            for blocker in &eval.hygiene_blockers {
+                if !report.blockers.contains(blocker) {
+                    report.blockers.push(blocker.clone());
+                }
+            }
+            report.strict_eligible = false;
+        }
+        report.hygiene_attestation = Some(eval);
+    }
+    report
 }
